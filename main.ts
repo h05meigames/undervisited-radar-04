@@ -1,4 +1,4 @@
-// Undervisited Radar v2 base — logistic breakout model + projection gate.
+// Undervisited Radar v3 — logistic breakout model + stability-gated projection.
 // Node 22 stdlib-only, deterministic. Reads one snapshot from MAKEFUN_INPUT_DIR
 // (default /input) and writes {"ranked": [...]} to MAKEFUN_OUTPUT_DIR/<id>.out
 // (default /output). Run by the grader as `node main.ts` with no arguments,
@@ -19,7 +19,10 @@
 //     share of nonzero days, log last-day visits, log 30-day projection.
 //  3. Inclusion gate: a pick must project to >= 100,000 total visits
 //     (last-3-days level grown exponentially for 30 days at the R^2-
-//     discounted growth rate, capped at 0.20/day, summed over the 30 days).
+//     discounted growth rate, capped at 0.20/day, summed over the 30 days)
+//     AND its last 3 days must be sustained: min(last 3) / max(last 3)
+//     >= 0.25. A one-day spike inflates the last-3-days mean and sails
+//     through a projection-only gate; the stability condition blocks it.
 //     If nothing passes the gate, fall back to the ungated ranking so a
 //     breakout week is never answered empty.
 //
@@ -27,16 +30,25 @@
 //  v1 (projection-only ranking): 6/13 pass, sum 5.53. Real weakness: pure
 //  projection promotes one-day spikes and new launches and fails every
 //  quiet week.
-//  v2 (this file): 12/13 pass, sum 9.37 on the public examples (p01 0.387,
-//  just under the 0.4 bar; all other cases pass). Leave-one-case-out with
-//  the same recipe: 11/12 pass, sum 8.31 — not memorised.
-//  The single p01 miss: its two breakouts are a 3-day-old launch (rank 13)
-//  and a steady grower (rank 6 by probability, picked 2nd after gating).
-//  The wrong 1st pick is an end-spike game: flat ~400/day for 12 days,
-//  then 10,853 and 4,178 in the last two days. Its last-3-days mean is
-//  inflated by the spike, so it sails through the projection gate while
-//  the genuine launch does not rank high enough. v3 (next commit) closes
-//  that hole with a last-3-days stability condition on the gate.
+//  v2: 12/13 pass, sum 9.37 on the public examples (p01 0.387, just under
+//  the 0.4 bar; all other cases pass). Leave-one-case-out with the same
+//  recipe: 11/12 pass, sum 8.31 — not memorised.
+//  v3 (this file): 13/13 pass, sum 9.60. The only change vs v2 is the
+//  stability condition on the gate (threshold 0.25, chosen in the middle
+//  of the flat plateau 0.15–0.40 where every threshold gives the same
+//  13/13; 0.50 is too strict and breaks p02). It fixes p01 (0.387 -> 0.613:
+//  the end-spike game g94826, flat ~400/day then 10,853 and 4,178, is gated
+//  out; the steady grower g45301 moves to 1st) and changes only two other
+//  cases' picks (p02, p04) with no score change. Known trade-off: 9 of the
+//  68 practice breakouts have a zero day in their last 3 (stability 0) and
+//  are gated out — all very young launches — but none of them was picked by
+//  v2 either, so no case regresses.
+//  Variants tried and rejected on the public set: adding last-3-days
+//  stability as a 14th logistic feature (13/13, sum 9.31 — p08 drops;
+//  the fitted weight is only +0.05, the model cannot learn the spike
+//  subtype from 68 positives); winsorizing slope and week2/week1
+//  (10/13, sum 7.46); refitting with the stability feature + gate
+//  (13/13, sum 9.54 — worse than v2 weights + gate, so v2 weights kept).
 import { readFileSync, writeFileSync, readdirSync, mkdirSync } from 'node:fs';
 import { join } from 'node:path';
 
@@ -72,11 +84,16 @@ function features(g) {
   const first = d.slice(0, half).reduce((a, b) => a + b, 0);
   const second = d.slice(half).reduce((a, b) => a + b, 0);
   const w2w1 = first > 0 ? second / first : (second > 0 ? 2 : 1);
-  const last3 = d.slice(-3).reduce((a, b) => a + b, 0) / Math.min(3, n);
+  const last3arr = d.slice(-3);
+  const last3 = last3arr.reduce((a, b) => a + b, 0) / Math.min(3, n);
   const last1 = d.length ? d[d.length - 1] : 0;
   const mean = d.reduce((a, b) => a + b, 0) / n;
   const maxd = d.length ? Math.max(...d) : 0;
   const spike = mean > 0 ? maxd / mean : 1;
+  // Sustained level of the last 3 days: 1 when all three days are equal,
+  // near 0 when the level comes from a single spike day.
+  const l3min = Math.min(...last3arr), l3max = Math.max(...last3arr);
+  const stab = l3max > 0 ? l3min / l3max : 0;
   let maxJump = 0;
   for (let i = 1; i < d.length; i++) maxJump = Math.max(maxJump, d[i] - d[i - 1]);
   const gEff = Math.max(-0.2, Math.min(0.2, slope)) * (0.3 + 0.7 * r2);
@@ -99,7 +116,7 @@ function features(g) {
   let z = B;
   for (let j = 0; j < 13; j++) z += W[j] * ((fv[j] - MU[j]) / SD[j]);
   const p = 1 / (1 + Math.exp(-Math.max(-30, Math.min(30, z))));
-  return { p, proj, slope, w2w1 };
+  return { p, proj, slope, w2w1, stab };
 }
 
 function main() {
@@ -126,10 +143,13 @@ function main() {
         for (const g of games) {
           if (!(g.visits < 25000)) continue;
           const f = features(g);
-          cands.push({ id: String(g.id), p: f.p, proj: f.proj });
+          cands.push({ id: String(g.id), p: f.p, proj: f.proj, stab: f.stab });
         }
         cands.sort((a, b) => b.p - a.p);
-        let picks = cands.filter((c) => c.proj >= 100000).slice(0, L);
+        // Stability gate: a pick must project to >= 100,000 AND hold its
+        // level across the last 3 days (min/max >= 0.25), so a single spike
+        // day cannot inflate its way in. Fallback unchanged.
+        let picks = cands.filter((c) => c.proj >= 100000 && c.stab >= 0.25).slice(0, L);
         if (!picks.length) picks = cands.slice(0, L);
         ranked = picks.map((c) => c.id);
       }
